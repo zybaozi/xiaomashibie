@@ -18,8 +18,8 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      # ubuntu-latest 已预装完整 Android SDK（含 platforms-34/35），无需 setup-android
+      # android-actions/setup-android@v3 在新镜像上会因废弃的 'tools' 包报错
 
       - name: Set up Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
