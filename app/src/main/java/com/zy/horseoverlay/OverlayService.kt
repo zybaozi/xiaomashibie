@@ -253,7 +253,8 @@ class OverlayService : Service() {
     }
 
     companion object {
-        private const val DisplayManager_VD_FLAGS =
+        // 注意：不能用 const val —— Java 静态 final 字段不是 Kotlin 编译期常量
+        private val DisplayManager_VD_FLAGS =
             android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR
     }
 }
