@@ -121,8 +121,52 @@ object Solver {
 
     // ================= 阶数识别 =================
 
+    /** FFT 谱峰法（只需 3..20 次 DFT 点积）：谱索引 k 对应周期 size/k，
+     *  k 即网格阶数。对缝隙明暗/渐变/JPEG 噪声都鲁棒 */
+    private fun gridSizeAutocorr(mask: BooleanArray, w: Int, h: Int,
+                                 l: Int, t: Int, r: Int, b: Int): Int? {
+        val bw = r - l
+        val bh = b - t
+        val col = FloatArray(bw)
+        val row = FloatArray(bh)
+        for (y in t until b) {
+            val row0 = y * w
+            for (x in l until r) {
+                if (mask[row0 + x]) { col[x - l]++; row[y - t]++ }
+            }
+        }
+        val nx = bestNBySpectrum(col)
+        val ny = bestNBySpectrum(row)
+        return if (nx != null && ny != null && nx == ny) nx else null
+    }
+
+    private fun bestNBySpectrum(prof: FloatArray): Int? {
+        var sum = 0f
+        for (v in prof) sum += v
+        if (sum <= 0f) return null
+        val mean = sum / prof.size
+        var bestK = 0
+        var bestAmp = 0f
+        for (k in 3..20) {
+            var re = 0f
+            var im = 0f
+            for (i in prof.indices) {
+                val v = prof[i] - mean
+                val ang = (2.0 * Math.PI * k * i / prof.size).toFloat()
+                re += v * kotlin.math.cos(ang)
+                im -= v * kotlin.math.sin(ang)
+            }
+            val amp = kotlin.math.sqrt(re * re + im * im)
+            if (amp > bestAmp) { bestAmp = amp; bestK = k }
+        }
+        return if (bestK in 3..20) bestK else null
+    }
+
     private fun gridSize(mask: BooleanArray, w: Int, h: Int,
                          l: Int, t: Int, r: Int, b: Int): Int? {
+        // 1) 自相关谱峰法（对缝隙明暗/渐变最鲁棒）
+        gridSizeAutocorr(mask, w, h, l, t, r, b)?.let { return it }
+        // 2) 段数投票
         val votes = HashMap<Int, Int>()
         // 行方向（水平扫描）
         for (y in t until b) {
@@ -189,31 +233,57 @@ object Solver {
                              l: Int, t: Int, r: Int, b: Int, n: Int): FloatArray {
         val pitchX = (r - l) / n.toFloat()
         val pitchY = (b - t) / n.toFloat()
-        val half = (minOf(pitchX, pitchY) * 0.40f).toInt().coerceAtLeast(2)
+        val p = minOf(pitchX, pitchY)
+        val rmin = p * 0.30f    // 排除中心：马匹图标 / 上次识别的红圆标记
+        val rmax = p * 0.47f    // 排除角部：圆角格四角的背景
+        val half = (p * 0.50f).toInt()
         val out = FloatArray(n * n * 3)
         val counter = HashMap<Int, Int>()
         for (i in 0 until n) {
             for (j in 0 until n) {
                 counter.clear()
-                val cy = t + (pitchY * (i + 0.5f)).toInt()
-                val cx = l + (pitchX * (j + 0.5f)).toInt()
-                val y0 = (cy - half).coerceAtLeast(0); val y1 = (cy + half).coerceAtMost(h)
-                val x0 = (cx - half).coerceAtLeast(0); val x1 = (cx + half).coerceAtMost(w)
+                val cy = t + pitchY * (i + 0.5f)
+                val cx = l + pitchX * (j + 0.5f)
+                val y0 = (cy.toInt() - half).coerceAtLeast(0)
+                val y1 = (cy.toInt() + half).coerceAtMost(h)
+                val x0 = (cx.toInt() - half).coerceAtLeast(0)
+                val x1 = (cx.toInt() + half).coerceAtMost(w)
                 for (yy in y0 until y1) {
                     val row = yy * w
                     for (xx in x0 until x1) {
-                        val p = px[row + xx]
-                        val key = (((p shr 16) and 0xFF) / 8 shl 10) or
-                                  (((p shr 8) and 0xFF) / 8 shl 5) or
-                                  ((p and 0xFF) / 8)
+                        val dx = xx + 0.5f - cx
+                        val dy = yy + 0.5f - cy
+                        val d = kotlin.math.sqrt(dx * dx + dy * dy)
+                        if (d < rmin || d > rmax) continue
+                        val pk = px[row + xx]
+                        val key = (((pk shr 16) and 0xFF) / 8 shl 10) or
+                                  (((pk shr 8) and 0xFF) / 8 shl 5) or
+                                  ((pk and 0xFF) / 8)
                         counter[key] = (counter[key] ?: 0) + 1
                     }
                 }
-                var bk = 0; var bc = -1
-                for ((kk, cc) in counter) if (cc > bc) { bc = cc; bk = kk }
-                out[(i * n + j) * 3] = ((bk shr 10) and 0x1F) * 8f + 4f
-                out[(i * n + j) * 3 + 1] = ((bk shr 5) and 0x1F) * 8f + 4f
-                out[(i * n + j) * 3 + 2] = (bk and 0x1F) * 8f + 4f
+                if (counter.isNotEmpty()) {
+                    var bk = 0; var bc = -1
+                    for ((kk, cc) in counter) if (cc > bc) { bc = cc; bk = kk }
+                    out[(i * n + j) * 3] = ((bk shr 10) and 0x1F) * 8f + 4f
+                    out[(i * n + j) * 3 + 1] = ((bk shr 5) and 0x1F) * 8f + 4f
+                    out[(i * n + j) * 3 + 2] = (bk and 0x1F) * 8f + 4f
+                } else {
+                    // 极小格子兜底：中心 5×5 均值
+                    val cyi = cy.toInt().coerceIn(0, h - 1)
+                    val cxi = cx.toInt().coerceIn(0, w - 1)
+                    var rs = 0f; var gs = 0f; var bs = 0f; var cnt = 0
+                    for (yy in (cyi - 2).coerceAtLeast(0)..(cyi + 2).coerceAtMost(h - 1)) {
+                        for (xx in (cxi - 2).coerceAtLeast(0)..(cxi + 2).coerceAtMost(w - 1)) {
+                            val pk = px[yy * w + xx]
+                            rs += ((pk shr 16) and 0xFF); gs += ((pk shr 8) and 0xFF)
+                            bs += (pk and 0xFF); cnt++
+                        }
+                    }
+                    out[(i * n + j) * 3] = rs / cnt
+                    out[(i * n + j) * 3 + 1] = gs / cnt
+                    out[(i * n + j) * 3 + 2] = bs / cnt
+                }
             }
         }
         return out

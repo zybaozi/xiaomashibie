@@ -42,6 +42,16 @@ class OverlayService : Service() {
     private var dpi = 0
     private val main = Handler(Looper.getMainLooper())
 
+    // 微调偏移（叠加层原点校正后的手动微调，自动保存）
+    private lateinit var prefs: android.content.SharedPreferences
+    private var shiftX = 0f
+    private var shiftY = 0f
+    private var step = 30f
+    private var lastResult: Solver.Result? = null
+    private var adjustRow: LinearLayout? = null
+    private var offsetText: android.widget.TextView? = null
+    private var settingsBtn: Button? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -49,6 +59,10 @@ class OverlayService : Service() {
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         val metric = resources.displayMetrics
         dpi = metric.densityDpi
+        prefs = getSharedPreferences("overlay", MODE_PRIVATE)
+        shiftX = prefs.getFloat("shiftX", 0f)
+        shiftY = prefs.getFloat("shiftY", 0f)
+        step = prefs.getFloat("step", screenW / 40f)
         // Context 没有 windowManager 属性（那是 Activity 的），Service 必须走 getSystemService
         @Suppress("DEPRECATION")
         val real = android.graphics.Point().also { wm.defaultDisplay.getRealSize(it) }
@@ -108,23 +122,79 @@ class OverlayService : Service() {
 
     private fun addPanel() {
         val panelLayout = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+            orientation = LinearLayout.VERTICAL
             setPadding(12, 12, 12, 12)
             background = android.graphics.drawable.GradientDrawable().apply {
                 setColor(0x66222222)
                 cornerRadius = 24f
             }
         }
+        val row1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
         val bRec = Button(this).apply { text = "识别" }
         val bClear = Button(this).apply { text = "清空" }
-        panelLayout.addView(bRec)
-        panelLayout.addView(bClear)
+        val bSet = Button(this).apply { text = "设置" }
+        row1.addView(bRec)
+        row1.addView(bClear)
+        row1.addView(bSet)
+        panelLayout.addView(row1)
+
+        // 第二行：上下左右微调 + 归零 + 收起（默认收起）
+        val row2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            visibility = View.GONE
+        }
+        fun arrow(label: String, dx: Float, dy: Float): Button =
+            Button(this).apply {
+                text = label
+                setOnClickListener { nudge(dx, dy) }
+            }
+        row2.addView(arrow("↑", 0f, -1f))
+        row2.addView(arrow("↓", 0f, 1f))
+        row2.addView(arrow("←", -1f, 0f))
+        row2.addView(arrow("→", 1f, 0f))
+        val txt = android.widget.TextView(this).apply {
+            text = offsetLabel()
+            setTextColor(0xFFFFFFFF.toInt())
+            gravity = Gravity.CENTER
+            minWidth = 120
+        }
+        offsetText = txt
+        row2.addView(txt)
+        row2.addView(Button(this).apply {
+            text = "归零"
+            setOnClickListener {
+                shiftX = 0f; shiftY = 0f; saveShift(); renderResult()
+                txt.text = offsetLabel()
+            }
+        })
+        row2.addView(Button(this).apply {
+            text = "收起"
+            setOnClickListener {
+                row2.visibility = View.GONE
+                bSet.text = "设置"
+            }
+        })
+        adjustRow = row2
+        panelLayout.addView(row2)
 
         bRec.setOnClickListener { onRecognize() }
         bClear.setOnClickListener {
+            lastResult = null
             markerView?.points = FloatArray(0)
             markerView?.invalidate()
         }
+        bSet.setOnClickListener {
+            if (row2.visibility == View.GONE) {
+                row2.visibility = View.VISIBLE
+                bSet.text = "收起"
+            } else {
+                row2.visibility = View.GONE
+                bSet.text = "设置"
+            }
+        }
+        settingsBtn = bSet
 
         val pp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -180,6 +250,7 @@ class OverlayService : Service() {
     private fun hitChild(parent: LinearLayout, rawX: Float, rawY: Float) {
         for (i in 0 until parent.childCount) {
             val v = parent.getChildAt(i)
+            if (v is android.view.ViewGroup) { hitChild(v as LinearLayout, rawX, rawY); continue }
             val loc = IntArray(2)
             v.getLocationOnScreen(loc)
             if (rawX >= loc[0] && rawX <= loc[0] + v.width &&
@@ -206,18 +277,53 @@ class OverlayService : Service() {
                 if (result == null) {
                     toast("识别失败：未找到棋盘或无解")
                 } else {
-                    val pts = FloatArray(result.points.size * 2)
-                    result.points.forEachIndexed { i, rc ->
-                        pts[i * 2] = result.xs[rc[1]]
-                        pts[i * 2 + 1] = result.ys[rc[0]]
-                    }
-                    markerView?.radius = result.radius
-                    markerView?.points = pts
-                    markerView?.invalidate()
+                    lastResult = result
+                    step = result.radius / 0.30f / 4f   // 步长 = 1/4 格距
+                    prefs.edit().putFloat("step", step).apply()
+                    renderResult()
                     toast("已标记 ${result.points.size} 匹小马\n" + result.mapText)
                 }
             }
         }.start()
+    }
+
+    /** 把最近一次求解结果画到叠加层：
+     *  屏幕坐标 - 叠加层原点偏移（状态栏等）- 用户微调偏移 */
+    private fun renderResult() {
+        val mv = markerView ?: return
+        val result = lastResult
+        if (result == null) {
+            mv.points = FloatArray(0)
+            mv.invalidate()
+            return
+        }
+        val loc = IntArray(2)
+        mv.getLocationOnScreen(loc)   // 悬浮窗原点在屏幕上的位置
+        val pts = FloatArray(result.points.size * 2)
+        result.points.forEachIndexed { i, rc ->
+            pts[i * 2] = result.xs[rc[1]] - loc[0] + shiftX
+            pts[i * 2 + 1] = result.ys[rc[0]] - loc[1] + shiftY
+        }
+        mv.radius = result.radius
+        mv.points = pts
+        mv.invalidate()
+    }
+
+    private fun offsetLabel(): String =
+        String.format("dx=%.0f\ndy=%.0f", shiftX, shiftY)
+
+    private fun saveShift() {
+        prefs.edit().putFloat("shiftX", shiftX)
+            .putFloat("shiftY", shiftY)
+            .putFloat("step", step).apply()
+    }
+
+    private fun nudge(dx: Float, dy: Float) {
+        shiftX += dx * step
+        shiftY += dy * step
+        saveShift()
+        offsetText?.text = offsetLabel()
+        renderResult()
     }
 
     private fun imageToBitmap(img: Image): Bitmap {
