@@ -53,22 +53,64 @@ object Solver {
             mask[i] = dr * dr + dg * dg + db * db > BG_DIFF2
         }
 
-        // ---- 3) 闭运算（可分离滑窗最大/最小），半径随分辨率缩放 ----
-        val rad = (w / 1216f * 6f).toInt().coerceIn(3, 12)
-        val closed = erode(dilate(mask, w, h, rad), w, h, rad)
+        // ---- 3) 棋盘定位：闭运算半径自适应 ----
+        // 不同游戏格子间隙差异很大（8px ~ 40px+），从小到大尝试半径，
+        // 取"近似方形 + 高实心度"候选中面积最大者（棋盘永远大于单格/局部块）
+        val scale = w / 1216f
+        var bestArea = -1L
+        var bl = 0; var bt2 = 0; var br = 0; var bb = 0
+        for (baseR in intArrayOf(4, 7, 12, 18, 26)) {
+            val rad = Math.max(2, Math.round(baseR * scale))
+            val closed = erode(dilate(mask, w, h, rad), w, h, rad)
+            val colP = IntArray(w)
+            val rowP = IntArray(h)
+            for (y in 0 until h) {
+                val row = y * w
+                for (x in 0 until w) if (closed[row + x]) { colP[x]++; rowP[y]++ }
+            }
+            val lr = longestRun(colP) ?: continue
+            val tb = longestRun(rowP) ?: continue
+            val l = lr[0]; val r = lr[1]; val t = tb[0]; val b = tb[1]
+            val bw = r - l; val bh = b - t
+            if (minOf(bw, bh) < w * 0.10f) continue            // 太小，不是棋盘
+            val aspect = bw / Math.max(bh, 1).toFloat()
+            if (aspect < 0.6f || aspect > 1.7f) continue       // 非近似方形（如单行块）
+            var cnt = 0
+            for (y in t until b) {
+                val row = y * w
+                for (x in l until r) if (closed[row + x]) cnt++
+            }
+            if (cnt / (bw.toFloat() * bh) < 0.60f) continue    // 缝隙没桥接住，镂空
+            val area = bw.toLong() * bh
+            if (area > bestArea) { bestArea = area; bl = l; bt2 = t; br = r; bb = b }
+        }
+        if (bestArea < 0) return null
 
-        // ---- 4) 投影最长连续段 → 棋盘包围盒 ----
-        val colP = IntArray(w)
-        val rowP = IntArray(h)
-        for (y in 0 until h) {
+        // ---- 4) 饱和色精修：卡片阴影/白边是低饱和灰，会污染闭运算包围盒 ----
+        var fx0 = 0; var fy0 = 0; var fx1 = -1; var fy1 = -1
+        var satCnt = 0
+        for (y in bt2 until bb) {
             val row = y * w
-            for (x in 0 until w) {
-                if (closed[row + x]) { colP[x]++; rowP[y]++ }
+            for (x in bl until br) {
+                val p = px[row + x]
+                val rr = (p shr 16) and 0xFF; val gg = (p shr 8) and 0xFF; val bbv = p and 0xFF
+                val mx = maxOf(rr, gg, bbv)
+                val mn = minOf(rr, gg, bbv)
+                if (mx > 0 && (mx - mn) * 255f / mx > 30f) {
+                    if (satCnt == 0) { fx0 = x; fy0 = y; fx1 = x; fy1 = y }
+                    else {
+                        if (x < fx0) fx0 = x
+                        if (x > fx1) fx1 = x
+                        if (y < fy0) fy0 = y
+                        if (y > fy1) fy1 = y
+                    }
+                    satCnt++
+                }
             }
         }
-        val lr = longestRun(colP) ?: return null
-        val tb = longestRun(rowP) ?: return null
-        val l = lr[0]; val r = lr[1]; val t = tb[0]; val b = tb[1]
+        val l: Int; val t: Int; val r: Int; val b: Int
+        if (satCnt > 100) { l = fx0; t = fy0; r = fx1 + 1; b = fy1 + 1 }
+        else { l = bl; t = bt2; r = br; b = bb }
 
         // ---- 5) 网格阶数 ----
         val n = gridSize(mask, w, h, l, t, r, b)
@@ -121,52 +163,102 @@ object Solver {
 
     // ================= 阶数识别 =================
 
-    /** FFT 谱峰法（只需 3..20 次 DFT 点积）：谱索引 k 对应周期 size/k，
-     *  k 即网格阶数。对缝隙明暗/渐变/JPEG 噪声都鲁棒 */
-    private fun gridSizeAutocorr(mask: BooleanArray, w: Int, h: Int,
-                                 l: Int, t: Int, r: Int, b: Int): Int? {
-        val bw = r - l
-        val bh = b - t
-        val col = FloatArray(bw)
-        val row = FloatArray(bh)
+    private fun profiles(mask: BooleanArray, w: Int,
+                         l: Int, t: Int, r: Int, b: Int): Pair<FloatArray, FloatArray> {
+        val col = FloatArray(r - l)
+        val row = FloatArray(b - t)
         for (y in t until b) {
             val row0 = y * w
             for (x in l until r) {
                 if (mask[row0 + x]) { col[x - l]++; row[y - t]++ }
             }
         }
-        val nx = bestNBySpectrum(col)
-        val ny = bestNBySpectrum(row)
-        return if (nx != null && ny != null && nx == ny) nx else null
+        return col to row
     }
 
-    private fun bestNBySpectrum(prof: FloatArray): Int? {
-        var sum = 0f
-        for (v in prof) sum += v
-        if (sum <= 0f) return null
-        val mean = sum / prof.size
-        var bestK = 0
-        var bestAmp = 0f
-        for (k in 3..20) {
-            var re = 0f
-            var im = 0f
-            for (i in prof.indices) {
-                val v = prof[i] - mean
-                val ang = (2.0 * Math.PI * k * i / prof.size).toFloat()
-                re += v * kotlin.math.cos(ang)
-                im -= v * kotlin.math.sin(ang)
-            }
-            val amp = kotlin.math.sqrt(re * re + im * im)
-            if (amp > bestAmp) { bestAmp = amp; bestK = k }
+    /** 谷底计数：平滑后数投影低于 45% 动态阈值的谷段（格缝），
+     *  要求 N-1 条缝等距（±25%）才可信 */
+    private fun bestNByValleys(prof: FloatArray): Int? {
+        val m = prof.size
+        val sm = FloatArray(m)
+        for (i in 0 until m) {
+            val a = prof[if (i > 0) i - 1 else 0]
+            val c = prof[if (i < m - 1) i + 1 else m - 1]
+            sm[i] = (a + prof[i] + c) / 3f
         }
-        return if (bestK in 3..20) bestK else null
+        var hi = Float.NEGATIVE_INFINITY
+        var lo = Float.POSITIVE_INFINITY
+        for (v in sm) { if (v > hi) hi = v; if (v < lo) lo = v }
+        if (hi - lo < 1e-6f) return null
+        val thr = lo + (hi - lo) * 0.45f
+        val centers = ArrayList<Float>()
+        var i = 0
+        while (i < m) {
+            if (sm[i] < thr) {
+                var j = i
+                while (j < m && sm[j] < thr) j++
+                centers.add((i + j - 1) / 2f)
+                i = j
+            } else i++
+        }
+        if (centers.size < 2) return null
+        val d = FloatArray(centers.size - 1)
+        for (k in d.indices) d[k] = centers[k + 1] - centers[k]
+        val sorted = d.clone(); Arrays.sort(sorted)
+        val med = sorted[sorted.size / 2]
+        if (med <= 0f) return null
+        for (v in d) if (Math.abs(v - med) >= med * 0.25f) return null
+        val n = centers.size + 1
+        return if (n in 3..20) n else null
+    }
+
+    /** 对齐打分兜底：候选 N 下格心窗口均值应高、j*pitch 窗口均值应低。
+     *  用均值而非 min/max——粗粒度错误候选的宽窗口总会罩住一条细缝，
+     *  min 会误判，均值不会 */
+    private fun bestNByAlign(prof: FloatArray): Int? {
+        val size = prof.size
+        var bestN = -1
+        var bestScore = Float.NEGATIVE_INFINITY
+        for (N in 3..20) {
+            val pitch = size / N.toFloat()
+            val wdw = Math.max(1, (pitch * 0.10f).toInt())
+            var cellSum = 0f
+            var boundSum = 0f
+            for (j in 0 until N) {
+                val pos = Math.round((j + 0.5f) * pitch)
+                val lo = Math.max(0, pos - wdw); val hi = Math.min(size, pos + wdw + 1)
+                if (hi > lo) {
+                    var s = 0f
+                    for (k in lo until hi) s += prof[k]
+                    cellSum += s / (hi - lo)
+                }
+            }
+            for (j in 1 until N) {
+                val pos = Math.round(j * pitch)
+                val lo = Math.max(0, pos - wdw); val hi = Math.min(size, pos + wdw + 1)
+                if (hi > lo) {
+                    var s = 0f
+                    for (k in lo until hi) s += prof[k]
+                    boundSum += s / (hi - lo)
+                }
+            }
+            val score = cellSum / N - boundSum / (N - 1)
+            if (score > bestScore) { bestScore = score; bestN = N }
+        }
+        return if (bestN in 3..20) bestN else null
     }
 
     private fun gridSize(mask: BooleanArray, w: Int, h: Int,
                          l: Int, t: Int, r: Int, b: Int): Int? {
-        // 1) 自相关谱峰法（对缝隙明暗/渐变最鲁棒）
-        gridSizeAutocorr(mask, w, h, l, t, r, b)?.let { return it }
-        // 2) 段数投票
+        // 1) 谷底计数（等距约束）→ 2) 对齐打分 → 3) 段数投票
+        val (col, row) = profiles(mask, w, l, t, r, b)
+        val nx = bestNByValleys(col)
+        val ny = bestNByValleys(row)
+        if (nx != null && nx == ny) return nx
+        val ax = bestNByAlign(col)
+        val ay = bestNByAlign(row)
+        if (ax != null && ax == ay) return ax
+        // 3) 段数投票
         val votes = HashMap<Int, Int>()
         // 行方向（水平扫描）
         for (y in t until b) {
