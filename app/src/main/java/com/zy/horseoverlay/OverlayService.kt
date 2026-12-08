@@ -49,10 +49,9 @@ class OverlayService : Service() {
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         val metric = resources.displayMetrics
         dpi = metric.densityDpi
-        // 用真实分辨率（含刘海/导航栏区域）
-        val real = android.graphics.Point()
+        // Context 没有 windowManager 属性（那是 Activity 的），Service 必须走 getSystemService
         @Suppress("DEPRECATION")
-        windowManager.defaultDisplay.getRealSize(real)
+        val real = android.graphics.Point().also { wm.defaultDisplay.getRealSize(it) }
         screenW = real.x
         screenH = real.y
     }
