@@ -51,6 +51,10 @@ class OverlayService : Service() {
     private var adjustRow: LinearLayout? = null
     private var offsetText: android.widget.TextView? = null
     private var settingsBtn: Button? = null
+    // 双黄蛋模式：每行/每列/每种颜色各 2 只（否则各 1 只）
+    private var doubleMode = false
+    private var modeBtn: Button? = null
+    private var recBtn: Button? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -62,6 +66,7 @@ class OverlayService : Service() {
         prefs = getSharedPreferences("overlay", MODE_PRIVATE)
         shiftX = prefs.getFloat("shiftX", 0f)
         shiftY = prefs.getFloat("shiftY", 0f)
+        doubleMode = prefs.getBoolean("doubleMode", false)
         step = prefs.getFloat("step", screenW / 40f)
         // Context 没有 windowManager 属性（那是 Activity 的），Service 必须走 getSystemService
         @Suppress("DEPRECATION")
@@ -140,7 +145,18 @@ class OverlayService : Service() {
         row1.addView(bSet)
         panelLayout.addView(row1)
 
-        // 第二行：上下左右微调 + 归零 + 收起（默认收起）
+        // 第二行：识别模式开关（单黄蛋 / 双黄蛋），常显
+        val rowMode = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val bMode = Button(this).apply {
+            setOnClickListener { toggleMode() }
+        }
+        rowMode.addView(bMode, LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        panelLayout.addView(rowMode)
+
+        // 第三行：上下左右微调 + 归零 + 收起（默认收起）
         val row2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             visibility = View.GONE
@@ -195,6 +211,9 @@ class OverlayService : Service() {
             }
         }
         settingsBtn = bSet
+        recBtn = bRec
+        modeBtn = bMode
+        updateModeUi()
 
         val pp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -261,6 +280,27 @@ class OverlayService : Service() {
         }
     }
 
+    /** 切换 单黄蛋(1只/行·列·色) / 双黄蛋(2只/行·列·色) 识别模式，模式自动保存 */
+    private fun toggleMode() {
+        doubleMode = !doubleMode
+        prefs.edit().putBoolean("doubleMode", doubleMode).apply()
+        updateModeUi()
+        // 换模式后旧标记已不代表当前规则，清掉避免误读
+        lastResult = null
+        markerView?.points = FloatArray(0)
+        markerView?.invalidate()
+        toast(if (doubleMode) "已切换：双黄蛋模式（每行/列/色各 2 只）"
+              else "已切换：普通模式（每行/列/色各 1 只）")
+    }
+
+    private fun updateModeUi() {
+        modeBtn?.apply {
+            text = if (doubleMode) "双黄蛋：开（2只）" else "双黄蛋：关（1只）"
+            setTextColor(if (doubleMode) 0xFFD32F2F.toInt() else 0xFF9E9E9E.toInt())
+        }
+        recBtn?.text = if (doubleMode) "识别·双" else "识别"
+    }
+
     private fun onRecognize() {
         val img = reader?.acquireLatestImage()
         if (img == null) {
@@ -269,19 +309,23 @@ class OverlayService : Service() {
         }
         val bmp = imageToBitmap(img)
         img.close()
-        toast("识别中…")
+        val dbl = doubleMode
+        toast(if (dbl) "识别中（双黄蛋）…" else "识别中…")
         Thread {
-            val result = Solver.solve(bmp)
+            val result = Solver.solve(bmp, dbl)
             bmp.recycle()
             main.post {
                 if (result == null) {
-                    toast("识别失败：未找到棋盘或无解")
+                    toast(if (dbl) "识别失败：双黄蛋模式未找到棋盘或无解，可试试关掉双黄蛋"
+                          else "识别失败：未找到棋盘或无解")
                 } else {
                     lastResult = result
                     step = result.radius / 0.30f / 4f   // 步长 = 1/4 格距
                     prefs.edit().putFloat("step", step).apply()
                     renderResult()
-                    toast("已标记 ${result.points.size} 匹小马\n" + result.mapText)
+                    val tag = if (dbl) "双黄蛋模式 " else ""
+                    toast("已标记 ${result.points.size} 只（$tag${result.n}×${result.n}）\n" +
+                          result.mapText)
                 }
             }
         }.start()

@@ -24,8 +24,17 @@ class MainActivity : Activity() {
         }
         val bOverlay = Button(this).apply { text = "1. 授予悬浮窗权限" }
         val bStart = Button(this).apply { text = "2. 启动悬浮窗（需授权录屏）" }
+        val tip = android.widget.TextView(this).apply {
+            text = "悬浮面板上的「双黄蛋」按钮切换识别模式（选择自动保存）：\n" +
+                    "· 关（普通）：每行、每列、每种颜色各 1 只\n" +
+                    "· 开（双黄蛋）：每行、每列、每种颜色各 2 只\n" +
+                    "两种模式都要求任意两只不能相邻（含斜对角）。"
+            setPadding(0, 48, 0, 0)
+            textSize = 14f
+        }
         root.addView(bOverlay)
         root.addView(bStart)
+        root.addView(tip)
         setContentView(root)
 
         bOverlay.setOnClickListener {

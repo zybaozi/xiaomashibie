@@ -23,8 +23,10 @@ object Solver {
     private const val BG_DIFF2 = 40 * 40        // 与背景色距离平方阈值
     private const val JUMP_DIFF2 = 40 * 40      // 扫描线颜色跳变阈值平方
 
-    /** rgb 压缩进 IntArray: colors[(i*n+j)*3 + c] */
-    fun solve(bmp: Bitmap): Result? {
+    /** rgb 压缩进 IntArray: colors[(i*n+j)*3 + c]
+     *  doubleMode = true 时为「双黄蛋」模式：每行/每列/每种颜色各 2 只，
+     *  且任意两只不能相邻（含斜对角）——即 2-star Star Battle。 */
+    fun solve(bmp: Bitmap, doubleMode: Boolean = false): Result? {
         val w = bmp.width
         val h = bmp.height
         val px = IntArray(w * h)
@@ -125,7 +127,9 @@ object Solver {
         val segOk = clusterSegment(colors, n, rid) || floodSegment(colors, n, rid)
 
         // ---- 8) 回溯求解 ----
-        val sol = if (segOk) backtrack(rid, n) else null
+        // 单黄蛋：每行/列/色域 1 只；双黄蛋：各 2 只
+        val quota = if (doubleMode) 2 else 1
+        val sol = if (segOk) backtrack(rid, n, quota) else null
         if (sol == null) return null
 
         // ---- 结果 ----
@@ -134,6 +138,7 @@ object Solver {
         val xs = FloatArray(n) { l + pitchX * (it + 0.5f) }
         val ys = FloatArray(n) { t + pitchY * (it + 0.5f) }
         val sb = StringBuilder()
+        if (doubleMode) sb.append("[双黄蛋 x2]\n")
         for (i in 0 until n) {
             for (j in 0 until n) sb.append(('A' + rid[i * n + j]))
             sb.append('\n')
@@ -498,25 +503,100 @@ object Solver {
 
     // ================= 回溯求解 =================
 
-    private fun backtrack(rid: IntArray, n: Int): List<IntArray>? {
-        val usedCol = BooleanArray(n)
-        val usedReg = BooleanArray(n)
-        val sol = ArrayList<IntArray>()
+    /**
+     * 按行放置，每行 [quota] 只（1 = 普通模式，2 = 双黄蛋模式）。
+     * 约束：
+     *  - 每列恰好 quota 只；每种色域恰好 quota 只
+     *  - 任意两只不能相邻（8 邻域）：同行/相邻行 |Δcol| <= 1 都不允许
+     * 剪枝：放置一行后做容量检查——剩余行里每种色域/每列还能放下的
+     *       数量必须 >= 还欠的数量，否则立即回溯。
+     */
+    private fun backtrack(rid: IntArray, n: Int, quota: Int): List<IntArray>? {
+        val usedCol = IntArray(n)   // 每列已放数量
+        val regCnt = IntArray(n)    // 每种色域已放数量
+        val rowCols = Array(n) { IntArray(quota) { -1 } }
+        val sol = ArrayList<IntArray>(n * quota)
 
-        fun bt(row: Int): Boolean {
-            if (row == n) return true
-            for (c in 0 until n) {
-                if (usedCol[c] || usedReg[rid[row * n + c]]) continue
-                if (sol.isNotEmpty() && Math.abs(sol[sol.size - 1][1] - c) <= 1) continue
-                usedCol[c] = true; usedReg[rid[row * n + c]] = true
-                sol.add(intArrayOf(row, c))
-                if (bt(row + 1)) return true
-                sol.removeAt(sol.size - 1)
-                usedCol[c] = false; usedReg[rid[row * n + c]] = false
+        fun feasible(nextRow: Int): Boolean {
+            // 色域容量：剩余可放格子数 >= 缺口
+            for (r in 0 until n) {
+                var need = quota - regCnt[r]
+                if (need <= 0) continue
+                var avail = 0
+                for (row in nextRow until n) {
+                    val base = row * n
+                    for (c in 0 until n) {
+                        if (rid[base + c] == r && usedCol[c] < quota) {
+                            avail++
+                            if (avail >= need) break
+                        }
+                    }
+                    if (avail >= need) break
+                }
+                if (avail < need) return false
             }
-            return false
+            // 列容量：剩余行里该列仍可用的格子数 >= 缺口
+            for (c in 0 until n) {
+                var need = quota - usedCol[c]
+                if (need <= 0) continue
+                var avail = 0
+                for (row in nextRow until n) {
+                    if (regCnt[rid[row * n + c]] < quota) {
+                        avail++
+                        if (avail >= need) break
+                    }
+                }
+                if (avail < need) return false
+            }
+            return true
         }
-        return if (bt(0)) sol else null
+
+        fun solveRow(row: Int): Boolean {
+            if (row == n) return true
+            val chosen = IntArray(quota)
+
+            fun choose(start: Int, depth: Int): Boolean {
+                if (depth == quota) {
+                    for (k in 0 until quota) {
+                        val c = chosen[k]
+                        usedCol[c]++; regCnt[rid[row * n + c]]++
+                        rowCols[row][k] = c
+                        sol.add(intArrayOf(row, c))
+                    }
+                    if (feasible(row + 1) && solveRow(row + 1)) return true
+                    for (k in 0 until quota) {
+                        val c = chosen[k]
+                        usedCol[c]--; regCnt[rid[row * n + c]]--
+                        rowCols[row][k] = -1
+                        sol.removeAt(sol.size - 1)
+                    }
+                    return false
+                }
+                for (c in start until n) {
+                    if (usedCol[c] >= quota) continue
+                    if (regCnt[rid[row * n + c]] >= quota) continue
+                    var ok = true
+                    // 同行已选：不能相邻
+                    for (k in 0 until depth) {
+                        if (Math.abs(chosen[k] - c) <= 1) { ok = false; break }
+                    }
+                    // 上一行：斜/正相邻都不允许
+                    if (ok && row > 0) {
+                        for (k in 0 until quota) {
+                            val pc = rowCols[row - 1][k]
+                            if (pc >= 0 && Math.abs(pc - c) <= 1) { ok = false; break }
+                        }
+                    }
+                    if (!ok) continue
+                    chosen[depth] = c
+                    if (choose(c + 1, depth + 1)) return true
+                }
+                return false
+            }
+            return choose(0, 0)
+        }
+
+        return if (solveRow(0)) sol else null
     }
 
     // ================= 形态学（可分离滑窗） =================
